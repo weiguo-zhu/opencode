@@ -694,12 +694,14 @@ export const RunCommand = effectCmd({
         // to stdout/UI. `client` is passed explicitly because attach mode may
         // rebind the SDK to the session's directory after the subscription is
         // created, and replies issued from inside the loop must use that client.
+        const progress = { last: Date.now() }
         async function loop(client: OpencodeClient, events: Awaited<ReturnType<typeof sdk.event.subscribe>>) {
           const toggles = new Map<string, boolean>()
           const sessions = new Set([sessionID])
           let error: string | undefined
 
           for await (const event of events.stream) {
+            progress.last = Date.now()
             if (event.type === "session.created" && event.properties.info.parentID) {
               if (sessions.has(event.properties.info.parentID)) sessions.add(event.properties.info.id)
             }
@@ -786,8 +788,9 @@ export const RunCommand = effectCmd({
                 err = String(props.error.data.message)
               }
               error = error ? error + EOL + err : err
-              if (emit("error", { error: props.error })) continue
+              if (emit("error", { error: props.error })) break
               UI.error(err)
+              break
             }
 
             if (
@@ -831,50 +834,105 @@ export const RunCommand = effectCmd({
         await share(client, sessionID)
 
         if (!interactive) {
-          const events = await client.event.subscribe()
-          const completed = loop(client, events).catch((e) => {
-            console.error(e)
-            process.exitCode = 1
-          })
-          async function finish() {
-            if (args.attach) return
-            const error = await completed
-            if (error) process.exitCode = 1
-          }
+          const controller = new AbortController()
+          try {
+            const events = await client.event.subscribe({ signal: controller.signal })
+            const completed = loop(client, events).catch((e) => {
+              console.error(e)
+              process.exitCode = 1
+            })
+            const stallMs = Number(process.env.OPENCODE_RUN_IDLE_TIMEOUT_MS) || 60000
+            const watchdog = setInterval(() => {
+              if (Date.now() - progress.last <= stallMs) return
+              clearInterval(watchdog)
+              console.error(`opencode run: no events for ${Math.round((Date.now() - progress.last) / 1000)}s, exiting`)
+              const streams = [process.stdout, process.stderr].filter((s) => s.writableLength > 0)
+              if (streams.length === 0) process.exit(1)
+              else {
+                let remaining = streams.length
+                for (const stream of streams) {
+                  stream.write("", () => {
+                    if (--remaining === 0) process.exit(1)
+                  })
+                }
+              }
+            }, 5000)
+            watchdog.unref?.()
+            const capMs = Number(process.env.OPENCODE_RUN_TIMEOUT_MS) || 10 * 60 * 1000
+            const cap = setTimeout(() => {
+              console.error(`opencode run: wall-clock limit (${Math.round(capMs / 1000)}s) reached, exiting`)
+              const streams = [process.stdout, process.stderr].filter((s) => s.writableLength > 0)
+              if (streams.length === 0) process.exit(1)
+              else {
+                let remaining = streams.length
+                for (const stream of streams) {
+                  stream.write("", () => {
+                    if (--remaining === 0) process.exit(1)
+                  })
+                }
+              }
+            }, capMs)
+            cap.unref?.()
+            async function finish() {
+              if (args.attach) return
+              const error = await Promise.race([
+                completed,
+                new Promise<undefined>((resolve) => {
+                  const timer = setTimeout(() => resolve(undefined), 15000)
+                  timer.unref?.()
+                }),
+              ])
+              if (error) process.exitCode = 1
+            }
 
-          if (args.command) {
-            const result = await client.session.command({
+            if (args.command) {
+              const request = client.session.command({
+                sessionID,
+                agent,
+                model: args.model,
+                command: args.command,
+                arguments: message,
+                variant: args.variant,
+              })
+              const result = await Promise.race([request, completed.then(() => undefined)])
+              if (result?.error) {
+                if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
+                process.exitCode = 1
+                return
+              }
+              await finish()
+              return
+            }
+
+            const model = pick(args.model)
+            const request = client.session.prompt({
               sessionID,
               agent,
-              model: args.model,
-              command: args.command,
-              arguments: message,
+              model,
               variant: args.variant,
+              parts: [...files, { type: "text", text: message }],
             })
-            if (result.error) {
+            const result = await Promise.race([request, completed.then(() => undefined)])
+            if (result?.error) {
               if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
               process.exitCode = 1
               return
             }
             await finish()
             return
+          } finally {
+            controller.abort()
+            const streams = [process.stdout, process.stderr].filter((s) => s.writableLength > 0)
+            if (streams.length === 0) process.exit()
+            else {
+              let remaining = streams.length
+              for (const stream of streams) {
+                stream.write("", () => {
+                  if (--remaining === 0) process.exit()
+                })
+              }
+            }
           }
-
-          const model = pick(args.model)
-          const result = await client.session.prompt({
-            sessionID,
-            agent,
-            model,
-            variant: args.variant,
-            parts: [...files, { type: "text", text: message }],
-          })
-          if (result.error) {
-            if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
-            process.exitCode = 1
-            return
-          }
-          await finish()
-          return
         }
 
         const model = pick(args.model)
