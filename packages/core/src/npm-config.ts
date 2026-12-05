@@ -4,7 +4,8 @@ import { fileURLToPath } from "url"
 // @ts-expect-error npm does not publish types for this internal config API.
 import Config from "@npmcli/config"
 // @ts-expect-error npm does not publish types for this internal config API.
-import { definitions, flatten, nerfDarts, shorthands } from "@npmcli/config/lib/definitions/index.js"
+import definitionsIndex from "@npmcli/config/lib/definitions/index.js"
+const { definitions, flatten, nerfDarts, shorthands } = definitionsIndex as any
 import { Effect } from "effect"
 
 const npmPath = fileURLToPath(new URL("..", import.meta.url))

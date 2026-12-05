@@ -92,6 +92,7 @@ const layer = Layer.effect(
               }),
             )
             yield* cache.ensure({ reference: repository, branch: source.branch, refresh: true }).pipe(
+              Effect.timeout("20 seconds"),
               Effect.catchCause((cause) =>
                 Effect.logWarning("failed to materialize reference", {
                   name,

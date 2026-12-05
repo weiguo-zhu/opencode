@@ -63,6 +63,11 @@ async function input(value?: string) {
   return piped + "\n" + value
 }
 
+function isNativeTuiUnavailable(error: unknown) {
+  const message = errorMessage(error)
+  return /OpenTUI|native FFI|node:ffi|linux-loong64|Unsupported OpenTUI/i.test(message)
+}
+
 export function resolveThreadDirectory(project?: string, envPWD = process.env.PWD, cwd = process.cwd()) {
   const root = Filesystem.resolve(envPWD ?? cwd)
   if (project) return Filesystem.resolve(path.isAbsolute(project) ? project : path.join(root, project))
@@ -295,6 +300,17 @@ export const TuiThreadCommand = cmd({
             },
           }),
         )
+      } catch (error) {
+        if (isNativeTuiUnavailable(error)) {
+          UI.error("The native TUI cannot start on this platform (linux-loong64).")
+          UI.println("")
+          UI.println("Use the web interface:    opencode web")
+          UI.println("Or non-interactive mode:  opencode run \"your prompt\"")
+          UI.println("")
+          UI.println(`Details: ${errorMessage(error)}`)
+          process.exit(1)
+        }
+        throw error
       } finally {
         await stop()
       }
